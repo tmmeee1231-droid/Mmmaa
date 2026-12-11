@@ -1,0 +1,496 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "ndk;25.2.9519653"
+      - name: Write project files
+        run: |
+          set -e
+          mkdir -p app/src/main/java/com/worm/ffmod
+          mkdir -p app/src/main/cpp
+          cat > settings.gradle <<'X_EOF'
+          include ':app'
+          rootProject.name = "FreeFireMod"
+          X_EOF
+          cat > build.gradle <<'X_EOF'
+          buildscript {
+              repositories { google(); mavenCentral() }
+              dependencies { classpath 'com.android.tools.build:gradle:8.1.4' }
+          }
+          allprojects { repositories { google(); mavenCentral() } }
+          X_EOF
+          cat > gradle.properties <<'X_EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2048m
+          X_EOF
+          cat > app/build.gradle <<'X_EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.worm.ffmod'
+              compileSdk 34
+              ndkVersion "25.2.9519653"
+              defaultConfig {
+                  applicationId "com.worm.ffmod"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+                  externalNativeBuild { cmake { cppFlags "-std=c++17" } }
+                  ndk { abiFilters 'arm64-v8a' }
+              }
+              externalNativeBuild { cmake { path "src/main/cpp/CMakeLists.txt" } }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          X_EOF
+          cat > app/src/main/AndroidManifest.xml <<'X_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application android:label="FFMod">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".OverlayService" android:exported="false"/>
+              </application>
+          </manifest>
+          X_EOF
+          cat > app/src/main/java/com/worm/ffmod/MainActivity.java <<'X_EOF'
+          package com.worm.ffmod;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout ll = new LinearLayout(this);
+                  ll.setOrientation(LinearLayout.VERTICAL);
+                  ll.setPadding(40, 160, 40, 40);
+                  Button perm = new Button(this);
+                  perm.setText("1) Overlay");
+                  perm.setOnClickListener(v -> {
+                      if (!Settings.canDrawOverlays(this)) {
+                          startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:" + getPackageName())));
+                      }
+                  });
+                  Button root = new Button(this);
+                  root.setText("2) Root Check");
+                  root.setOnClickListener(v -> {
+                      try {
+                          Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "id"});
+                          Toast.makeText(this, p.waitFor() == 0 ? "Root OK" : "No Root",
+                                  Toast.LENGTH_LONG).show();
+                      } catch (Exception e) {
+                          Toast.makeText(this, "Fail", Toast.LENGTH_LONG).show();
+                      }
+                  });
+                  Button start = new Button(this);
+                  start.setText("3) Start Menu");
+                  start.setOnClickListener(v -> {
+                      if (!Settings.canDrawOverlays(this)) return;
+                      Intent i = new Intent(this, OverlayService.class);
+                      if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+                      else startService(i);
+                      finish();
+                  });
+                  ll.addView(perm);
+                  ll.addView(root);
+                  ll.addView(start);
+                  setContentView(ll);
+              }
+          }
+          X_EOF
+          cat > app/src/main/java/com/worm/ffmod/NativeBridge.java <<'X_EOF'
+          package com.worm.ffmod;
+
+          public class NativeBridge {
+              static { System.loadLibrary("ffmod"); }
+              public static native int findGamePid();
+              public static native boolean init(int pid);
+              public static native void setEsp(boolean on);
+              public static native boolean isEspEnabled();
+              public static native void setAimbot(boolean on);
+              public static native void setFly(boolean on);
+              public static native void teleportToNearest();
+              public static native float[] getEspData(int w, int h);
+              public static native void release();
+          }
+          X_EOF
+          cat > app/src/main/java/com/worm/ffmod/EspView.java <<'X_EOF'
+          package com.worm.ffmod;
+
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.view.View;
+
+          public class EspView extends View {
+              private final Paint box = new Paint();
+              private final Paint label = new Paint();
+              public EspView(Context c) {
+                  super(c);
+                  box.setColor(Color.RED);
+                  box.setStrokeWidth(3f);
+                  box.setStyle(Paint.Style.STROKE);
+                  label.setColor(Color.YELLOW);
+                  label.setTextSize(30f);
+              }
+              @Override
+              protected void onDraw(Canvas c) {
+                  super.onDraw(c);
+                  if (!NativeBridge.isEspEnabled()) return;
+                  float[] data = NativeBridge.getEspData(getWidth(), getHeight());
+                  if (data != null) {
+                      for (int i = 0; i + 4 < data.length; i += 5) {
+                          float sx = data[i], sy = data[i + 1], hy = data[i + 2], d = data[i + 3];
+                          if (sx < 0 || sy < 0) continue;
+                          c.drawRect(sx - 40, hy - 10, sx + 40, sy + 120, box);
+                          c.drawText(String.format("%.0fm", d), sx - 40, hy - 20, label);
+                      }
+                  }
+                  postInvalidateOnAnimation();
+              }
+          }
+          X_EOF
+          cat > app/src/main/java/com/worm/ffmod/OverlayService.java <<'X_EOF'
+          package com.worm.ffmod;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.Switch;
+          import android.widget.TextView;
+
+          public class OverlayService extends Service {
+              private WindowManager wm;
+              private View menuView;
+              private EspView espView;
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  startForeground(1, buildNotification());
+                  wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  int type = Build.VERSION.SDK_INT >= 26
+                          ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                          : WindowManager.LayoutParams.TYPE_PHONE;
+                  TextView btn = new TextView(this);
+                  btn.setText("FF");
+                  btn.setTextSize(26);
+                  btn.setTextColor(Color.WHITE);
+                  btn.setBackgroundColor(0xAA000000);
+                  btn.setGravity(Gravity.CENTER);
+                  WindowManager.LayoutParams bp = new WindowManager.LayoutParams(
+                          120, 120, type,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                  | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                          PixelFormat.TRANSLUCENT);
+                  bp.gravity = Gravity.TOP | Gravity.START;
+                  bp.x = 40; bp.y = 200;
+                  wm.addView(btn, bp);
+                  LinearLayout panel = new LinearLayout(this);
+                  panel.setOrientation(LinearLayout.VERTICAL);
+                  panel.setBackgroundColor(0xE6000000);
+                  panel.setPadding(24, 24, 24, 24);
+                  Switch swWall = makeSwitch("Wallhack");
+                  Switch swAim  = makeSwitch("Headshot");
+                  Switch swFly  = makeSwitch("Fly");
+                  Button tp = new Button(this);
+                  tp.setText("Teleport");
+                  panel.addView(swWall);
+                  panel.addView(swAim);
+                  panel.addView(swFly);
+                  panel.addView(tp);
+                  WindowManager.LayoutParams pp = new WindowManager.LayoutParams(
+                          650, WindowManager.LayoutParams.WRAP_CONTENT, type,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                          PixelFormat.TRANSLUCENT);
+                  pp.gravity = Gravity.TOP | Gravity.START;
+                  pp.x = 60; pp.y = 350;
+                  menuView = panel;
+                  wm.addView(menuView, pp);
+                  menuView.setVisibility(View.GONE);
+                  espView = new EspView(this);
+                  WindowManager.LayoutParams ep = new WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.MATCH_PARENT,
+                          WindowManager.LayoutParams.MATCH_PARENT, type,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                  | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                                  | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                          PixelFormat.TRANSLUCENT);
+                  wm.addView(espView, ep);
+                  btn.setOnTouchListener(new DragTouch(bp));
+                  btn.setOnClickListener(v -> menuView.setVisibility(
+                          menuView.getVisibility() == View.GONE ? View.VISIBLE : View.GONE));
+                  swWall.setOnCheckedChangeListener((b, on) -> {
+                      NativeBridge.setEsp(on);
+                      espView.postInvalidateOnAnimation();
+                  });
+                  swAim.setOnCheckedChangeListener((b, on) -> NativeBridge.setAimbot(on));
+                  swFly.setOnCheckedChangeListener((b, on) -> NativeBridge.setFly(on));
+                  tp.setOnClickListener(v -> NativeBridge.teleportToNearest());
+                  new Thread(() -> {
+                      int pid = NativeBridge.findGamePid();
+                      if (pid > 0) NativeBridge.init(pid);
+                  }).start();
+                  return START_STICKY;
+              }
+
+              private Switch makeSwitch(String label) {
+                  Switch s = new Switch(this);
+                  s.setText(label);
+                  s.setTextColor(Color.WHITE);
+                  return s;
+              }
+
+              private Notification buildNotification() {
+                  String ch = "ffmod";
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      NotificationManager nm = getSystemService(NotificationManager.class);
+                      nm.createNotificationChannel(new NotificationChannel(
+                              ch, "FFMod", NotificationManager.IMPORTANCE_LOW));
+                  }
+                  return new Notification.Builder(this, ch)
+                          .setContentTitle("FFMod")
+                          .setContentText("running")
+                          .setSmallIcon(android.R.drawable.ic_menu_manage)
+                          .build();
+              }
+
+              private class DragTouch implements View.OnTouchListener {
+                  private final WindowManager.LayoutParams p;
+                  private int sx, sy;
+                  private float tx, ty;
+                  DragTouch(WindowManager.LayoutParams p) { this.p = p; }
+                  @Override
+                  public boolean onTouch(View v, MotionEvent e) {
+                      if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                          sx = p.x; sy = p.y;
+                          tx = e.getRawX(); ty = e.getRawY();
+                          return false;
+                      }
+                      if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                          p.x = (int) (sx + (e.getRawX() - tx));
+                          p.y = (int) (sy + (e.getRawY() - ty));
+                          wm.updateViewLayout(v, p);
+                          return true;
+                      }
+                      return false;
+                  }
+              }
+
+              @Override
+              public void onDestroy() {
+                  super.onDestroy();
+                  NativeBridge.release();
+                  try {
+                      if (menuView != null) wm.removeView(menuView);
+                      if (espView != null) wm.removeView(espView);
+                  } catch (Exception ignored) {}
+              }
+          }
+          X_EOF
+          cat > app/src/main/cpp/CMakeLists.txt <<'X_EOF'
+          cmake_minimum_required(VERSION 3.18)
+          project(ffmod)
+          add_library(ffmod SHARED native-lib.cpp)
+          find_library(log-lib log)
+          target_link_libraries(ffmod ${log-lib})
+          X_EOF
+          cat > app/src/main/cpp/Offsets.h <<'X_EOF'
+          #pragma once
+          #include <cstdint>
+          namespace Off {
+              constexpr uintptr_t Player_Transform = 0x30;
+              constexpr uintptr_t Transform_Pos    = 0x50;
+              constexpr uintptr_t Transform_Head   = 0x90;
+              constexpr uintptr_t Player_Camera    = 0x28;
+              constexpr uintptr_t Camera_Angles    = 0x30;
+              constexpr uintptr_t List_Count       = 0x18;
+              constexpr uintptr_t List_Array       = 0x10;
+          }
+          X_EOF
+          cat > app/src/main/cpp/Mem.h <<'X_EOF'
+          #pragma once
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstring>
+          #include <cstdlib>
+          #include <vector>
+          #include <sys/uio.h>
+          #include <unistd.h>
+          class Mem {
+          public:
+              int pid = 0;
+              template <class T> bool Read(uintptr_t addr, T& out) {
+                  struct iovec l { &out, sizeof(T) };
+                  struct iovec r { (void*)addr, sizeof(T) };
+                  return process_vm_readv(pid, &l, 1, &r, 1, 0) == (ssize_t)sizeof(T);
+              }
+              template <class T> T Read(uintptr_t addr) {
+                  T v{}; Read(addr, v); return v;
+              }
+              template <class T> bool Write(uintptr_t addr, T v) {
+                  struct iovec l { &v, sizeof(T) };
+                  struct iovec r { (void*)addr, sizeof(T) };
+                  return process_vm_writev(pid, &l, 1, &r, 1, 0) == (ssize_t)sizeof(T);
+              }
+              uintptr_t GetModuleBase(const char* name) {
+                  char path[64];
+                  snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+                  FILE* f = fopen(path, "r");
+                  if (!f) return 0;
+                  char line[512];
+                  uintptr_t base = 0;
+                  while (fgets(line, sizeof(line), f)) {
+                      if (strstr(line, name)) { sscanf(line, "%lx-", &base); break; }
+                  }
+                  fclose(f);
+                  return base;
+              }
+              std::vector<uint8_t> ReadBytes(uintptr_t addr, size_t n) {
+                  std::vector<uint8_t> b(n);
+                  struct iovec l { b.data(), n };
+                  struct iovec r { (void*)addr, n };
+                  process_vm_readv(pid, &l, 1, &r, 1, 0);
+                  return b;
+              }
+              uintptr_t PatternScan(uintptr_t base, size_t size, const char* pat) {
+                  std::vector<int> bytes;
+                  const char* p = pat;
+                  while (*p) {
+                      if (*p == '?') { bytes.push_back(-1); p++; }
+                      else { bytes.push_back((int)strtol(p, (char**)&p, 16)); }
+                      while (*p == ' ') p++;
+                  }
+                  auto data = ReadBytes(base, size);
+                  for (size_t i = 0; i + bytes.size() < data.size(); ++i) {
+                      bool ok = true;
+                      for (size_t j = 0; j < bytes.size(); ++j) {
+                          if (bytes[j] != -1 && data[i + j] != bytes[j]) { ok = false; break; }
+                      }
+                      if (ok) return base + i;
+                  }
+                  return 0;
+              }
+              uintptr_t ResolveRip(uintptr_t addr, int dispOffset, int instrLen) {
+                  int32_t disp = Read<int32_t>(addr + dispOffset);
+                  return addr + instrLen + disp;
+              }
+          };
+          X_EOF
+          cat > app/src/main/cpp/native-lib.cpp <<'X_EOF'
+          #include <jni.h>
+          #include <android/log.h>
+          #include <cmath>
+          #include <thread>
+          #include <atomic>
+          #include <vector>
+          #include "Mem.h"
+          #include "Offsets.h"
+          #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "FFMOD", __VA_ARGS__)
+          Mem mem;
+          std::atomic<bool> g_esp{false}, g_aim{false}, g_fly{false}, g_run{false};
+          uintptr_t g_base = 0, g_localPtr = 0, g_entityList = 0, g_viewMatrix = 0;
+          std::thread* g_worker = nullptr;
+          struct Vec3 { float x, y, z; };
+          static Vec3 ReadVec(uintptr_t a) { Vec3 v{}; mem.Read(a, v); return v; }
+          static uintptr_t GetLocal() { return g_localPtr ? mem.Read<uintptr_t>(g_localPtr) : 0; }
+          static bool GetEntityList(uintptr_t& arr, int& count) {
+              if (!g_entityList) return false;
+              uintptr_t list = mem.Read<uintptr_t>(g_entityList);
+              if (!list) return false;
+              count = mem.Read<int>(list + Off::List_Count);
+              arr = mem.Read<uintptr_t>(list + Off::List_Array);
+              return arr && count > 0 && count <= 64;
+          }
+          static bool Nearest(Vec3& outRoot, Vec3& outHead, float& outDist) {
+              uintptr_t local = GetLocal();
+              if (!local) return false;
+              uintptr_t ltf = mem.Read<uintptr_t>(local + Off::Player_Transform);
+              if (!ltf) return false;
+              Vec3 lpos = ReadVec(ltf + Off::Transform_Pos);
+              uintptr_t arr; int count;
+              if (!GetEntityList(arr, count)) return false;
+              bool found = false; float bd = 1e9f;
+              for (int i = 0; i < count; ++i) {
+                  uintptr_t ent = mem.Read<uintptr_t>(arr + i * 8);
+                  if (!ent || ent == local) continue;
+                  uintptr_t tf = mem.Read<uintptr_t>(ent + Off::Player_Transform);
+                  if (!tf) continue;
+                  Vec3 root = ReadVec(tf + Off::Transform_Pos);
+                  Vec3 head = ReadVec(tf + Off::Transform_Head);
+                  float dx = root.x - lpos.x, dy = root.y - lpos.y, dz = root.z - lpos.z;
+                  float d = sqrtf(dx * dx + dy * dy + dz * dz);
+                  if (d < bd && d < 300.f) { bd = d; outRoot = root; outHead = head; found = true; }
+              }
+              outDist = bd;
+              return found;
+          }
+          static void DoAimbot() {
+              uintptr_t local = GetLocal();
+              if (!local) return;
+              uintptr_t ltf = mem.Read<uintptr_t>(local + Off::Player_Transform);
+              if (!ltf) return;
+              Vec3 lpos = ReadVec(ltf + Off::Transform_Pos);
+              Vec3 root, head; float d;
+              if (!Nearest(root, head, d)) return;
+              float dx = head.x - lpos.x, dy = head.y - lpos.y, dz = head.z - lpos.z;
+              float hyp = sqrtf(dx * dx + dz * dz);
+              float yaw = atan2f(dx, dz) * 57.29578f;
+              float pitch = -atan2f(dy, hyp) * 57.29578f;
+              uintptr_t cam = mem.Read<uintptr_t>(local + Off::Player_Camera);
+              if (!cam) return;
+              mem.Write<float>(cam + Off::Camera_Angles, pitch);
+              mem.Write<float>(cam + Off::Camera_Angles + 4, yaw);
+          }
+          static void DoFly() {
+              uintptr_t local = GetLocal();
+              if (!local) return;
+              uintptr_t tf = mem.Read<uintptr_t>(local + Off::Player_Transform);
+              if (!tf) return;
+              Vec3 pos = ReadVec(tf + Off::Transform_Pos);
+              pos.y += 2.0f;
+              mem.Write<Vec3>(tf + Off::Transform_Pos, pos);
+          }
+          static void DoTeleport() {
+              uintptr_t
